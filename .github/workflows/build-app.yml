@@ -1,0 +1,38 @@
+name: Build QuickMD App
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build QuickMD (Release)
+        run: |
+          xcodebuild \
+            -project QuickMD/QuickMD.xcodeproj \
+            -scheme QuickMD \
+            -configuration Release \
+            -derivedDataPath build \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package QuickMD.app
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/Build/Products/Release/QuickMD.app \
+            QuickMD-macOS.zip
+
+      - name: Upload QuickMD.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickMD-macOS
+          path: QuickMD-macOS.zip
+          retention-days: 14

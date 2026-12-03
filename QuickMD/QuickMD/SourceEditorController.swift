@@ -1130,6 +1130,17 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
     /// range. ADDED, not replaced: `setAttributes` would also strip what
     /// NSTextView itself keeps on the range — the marked-text underline of an
     /// input method or a dead key composing there.
+    func textStorage(_ textStorage: NSTextStorage, willProcessEditing editedMask: NSTextStorageEditActions,
+                     range editedRange: NSRange, changeInLength delta: Int) {
+        guard editedMask.contains(.editedCharacters), !isFixingAttributes,
+              editedRange.length > 0, NSMaxRange(editedRange) <= textStorage.length else { return }
+        let attributes = baseAttributes
+        guard !attributes.isEmpty else { return }
+        isFixingAttributes = true
+        defer { isFixingAttributes = false }
+        textStorage.addAttributes(attributes, range: editedRange)
+    }
+
     func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
                      range editedRange: NSRange, changeInLength delta: Int) {
         // Every character change, whichever path made it (typing, undo, the
@@ -1140,13 +1151,6 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
             textGeneration &+= 1
             scheduleTint()
         }
-        guard editedMask.contains(.editedCharacters), !isFixingAttributes,
-              editedRange.length > 0, NSMaxRange(editedRange) <= textStorage.length else { return }
-        let attributes = baseAttributes
-        guard !attributes.isEmpty else { return }
-        isFixingAttributes = true
-        defer { isFixingAttributes = false }
-        textStorage.addAttributes(attributes, range: editedRange)
     }
 
     func textDidChange(_ notification: Notification) {
