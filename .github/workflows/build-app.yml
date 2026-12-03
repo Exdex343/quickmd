@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,13 +19,12 @@ jobs:
             -scheme QuickMD \
             -configuration Release \
             -derivedDataPath build \
-            DEVELOPMENT_TEAM="" \
-            CODE_SIGN_IDENTITY="-" \
-            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Package QuickMD.app
+      - name: Ad-hoc sign and package QuickMD.app
         run: |
+          codesign --force --deep --sign - build/Build/Products/Release/QuickMD.app
           ditto -c -k --sequesterRsrc --keepParent \
             build/Build/Products/Release/QuickMD.app \
             QuickMD-macOS.zip
