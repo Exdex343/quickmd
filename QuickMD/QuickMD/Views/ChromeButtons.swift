@@ -118,6 +118,7 @@ struct HeadingBlockView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
             }
         }
+        .environment(\.layoutDirection, BlockTextConverter.isRTLText(title) ? .rightToLeft : .leftToRight)
     }
 
     /// The button's leading inset in a row `rowWidth` wide: right after the

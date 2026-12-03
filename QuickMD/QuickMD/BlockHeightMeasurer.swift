@@ -1110,6 +1110,66 @@ final class FittingMathAttachment: NSTextAttachment {
 /// operate on byte-identical strings.
 enum BlockTextConverter {
 
+    /// Detects whether a string is RTL: true if its first strong directional character
+    /// is Hebrew/Arabic, OR if it contains more RTL letters than LTR letters (handles
+    /// Hebrew sentences starting with an English term or inline code span).
+    static func isRTLText(_ text: String) -> Bool {
+        var firstStrongIsRTL: Bool? = nil
+        var rtlCount = 0
+        var ltrCount = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x0590...0x05FF).contains(v) || (0xFB1D...0xFB4F).contains(v) ||
+               (0x0600...0x06FF).contains(v) || (0x0750...0x077F).contains(v) ||
+               (0x08A0...0x08FF).contains(v) || (0xFB50...0xFDFF).contains(v) ||
+               (0xFE70...0xFEFF).contains(v) {
+                if firstStrongIsRTL == nil { firstStrongIsRTL = true }
+                rtlCount += 1
+            } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) ||
+                      ((0x00C0...0x024F).contains(v) && v != 0x00D7 && v != 0x00F7) ||
+                      (0x0370...0x03FF).contains(v) || (0x0400...0x04FF).contains(v) {
+                if firstStrongIsRTL == nil { firstStrongIsRTL = false }
+                ltrCount += 1
+            }
+        }
+        guard rtlCount > 0 else { return false }
+        return (firstStrongIsRTL == true) || (rtlCount > ltrCount)
+    }
+
+    /// Applies RTL base writing direction per paragraph for Hebrew/Arabic text,
+    /// leaving LTR paragraphs and centered display-math lines untouched.
+    static func applyRTLParagraphStyles(to input: NSAttributedString) -> NSAttributedString {
+        guard input.length > 0 else { return input }
+        let str = input.string
+        let hasRTL = str.unicodeScalars.contains {
+            let v = $0.value
+            return (0x0590...0x05FF).contains(v) || (0xFB1D...0xFB4F).contains(v) ||
+                   (0x0600...0x06FF).contains(v) || (0x0750...0x077F).contains(v) ||
+                   (0x08A0...0x08FF).contains(v) || (0xFB50...0xFDFF).contains(v) ||
+                   (0xFE70...0xFEFF).contains(v)
+        }
+        guard hasRTL else { return input }
+
+        let mutable = NSMutableAttributedString(attributedString: input)
+        let nsStr = str as NSString
+        var location = 0
+        while location < nsStr.length {
+            let paraRange = nsStr.paragraphRange(for: NSRange(location: location, length: 0))
+            let paraText = nsStr.substring(with: paraRange)
+            if isRTLText(paraText) {
+                let existing = mutable.attribute(.paragraphStyle, at: paraRange.location, effectiveRange: nil) as? NSParagraphStyle
+                if existing?.alignment != .center {
+                    let style = (existing?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                    style.baseWritingDirection = .rightToLeft
+                    style.alignment = .natural
+                    mutable.addAttribute(.paragraphStyle, value: style, range: paraRange)
+                }
+            }
+            location = NSMaxRange(paraRange)
+        }
+        return mutable
+    }
+
     /// Does this paragraph contain inline `$…$` math?
     ///
     /// Same test the parse task applies when it fills `TextBlockMeta`, so a
@@ -1148,8 +1208,9 @@ enum BlockTextConverter {
                                        math: MathRendering) -> NSAttributedString {
         let mathFontSize = mathFontSize ?? 14 * fontScale
         guard hasInlineMath else {
-            return (try? NSAttributedString(attributed, including: \.appKit))
+            let plain = (try? NSAttributedString(attributed, including: \.appKit))
                 ?? NSAttributedString(string: String(attributed.characters))
+            return applyRTLParagraphStyles(to: plain)
         }
 
         let result = NSMutableAttributedString()
@@ -1212,7 +1273,7 @@ enum BlockTextConverter {
             }
         }
 
-        return result
+        return applyRTLParagraphStyles(to: result)
     }
 
     /// How an inline formula that does not typeset shows: its LaTeX as an
@@ -1355,7 +1416,7 @@ enum BlockTextConverter {
             lineStart = characters.index(after: lineEnd)
         }
         appendPlain(plainStart..<attributed.endIndex)
-        return result
+        return applyRTLParagraphStyles(to: result)
     }
 
     /// A quote or alert body as its text view shows it: `renderQuotedBody`'s
@@ -1418,11 +1479,15 @@ enum BlockTextConverter {
     static func plainCode(_ code: String, theme: MarkdownTheme, fontScale: CGFloat) -> NSAttributedString {
         let result = NSMutableAttributedString(string: code)
         let fullRange = NSRange(location: 0, length: (code as NSString).length)
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.baseWritingDirection = .leftToRight
+        paragraphStyle.alignment = .left
         result.addAttribute(.font,
                             value: theme.fonts.appKit(size: BlockLayout.Code.codeFontSize * fontScale,
                                                       monospaced: true),
                             range: fullRange)
         result.addAttribute(.foregroundColor, value: NSColor(theme.textColor), range: fullRange)
+        result.addAttribute(.paragraphStyle, value: paragraphStyle, range: fullRange)
         return result
     }
 

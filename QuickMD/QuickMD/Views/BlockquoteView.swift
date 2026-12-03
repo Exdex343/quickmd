@@ -79,6 +79,7 @@ struct BlockquoteView: View {
         .padding(.leading, Metrics.leadingInset)
         .padding(.vertical, Metrics.verticalPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.layoutDirection, BlockTextConverter.isRTLText(content) ? .rightToLeft : .leftToRight)
     }
 
     /// One attributed string for the whole quote body — see

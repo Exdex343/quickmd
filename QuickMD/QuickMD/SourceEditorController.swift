@@ -308,6 +308,7 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
 
     deinit {
         cancelTint()
+        cancelPendingDirectionUpdate()
     }
 
     private func configureTextView() {
@@ -347,6 +348,7 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.autoresizingMask = [.width]
         view.drawsBackground = true
+        view.defaultParagraphStyle = Self.ltrParagraphStyle
         view.setAccessibilityIdentifier("source-editor")
     }
 
@@ -421,13 +423,16 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
 
         if fontChanged || colorChanged {
             relayoutKeepingTop {
+                cancelPendingDirectionUpdate()
                 let attributes = baseAttributes
                 textView.typingAttributes = attributes
                 if textStorage.length > 0 {
                     textStorage.beginEditing()
                     textStorage.setAttributes(attributes, range: NSRange(location: 0, length: textStorage.length))
+                    applyParagraphDirections(in: NSRange(location: 0, length: textStorage.length))
                     textStorage.endEditing()
                 }
+                syncTypingParagraphStyle()
             }
         }
         updateGeometry()
@@ -608,10 +613,13 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
         textStorage.replaceCharacters(in: NSRange(location: 0, length: textStorage.length),
                                       with: NSAttributedString(string: normalized, attributes: baseAttributes))
         textStorage.endEditing()
+        cancelPendingDirectionUpdate()
+        applyParagraphDirections(in: NSRange(location: 0, length: textStorage.length))
         cachedIndentUnit = nil
         undoManager.removeAllActions()
         textView.breakUndoCoalescing()
         textView.setSelectedRange(NSRange(location: 0, length: 0))
+        syncTypingParagraphStyle()
         pendingTopOffset = nil
         dropPendingAnchor()
         scrollClip(toY: 0)
@@ -649,6 +657,8 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
         textStorage.replaceCharacters(in: NSRange(location: 0, length: textStorage.length),
                                       with: NSAttributedString(string: normalized, attributes: baseAttributes))
         textStorage.endEditing()
+        cancelPendingDirectionUpdate()
+        applyParagraphDirections(in: NSRange(location: 0, length: textStorage.length))
         cachedIndentUnit = nil
         undoManager.removeAllActions()
         textView.breakUndoCoalescing()
@@ -662,6 +672,7 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
             return range.location + min(column, range.length)
         }
         textView.setSelectedRange(NSRange(location: offset(line: caret.line, column: caret.column), length: 0))
+        syncTypingParagraphStyle()
         if let pendingTopLine {
             // Not laid out yet: the entry scroll still has to happen, now in
             // the new text.
@@ -1120,16 +1131,181 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
 
     // MARK: - NSTextStorageDelegate
 
-    /// Plain text has ONE style. Restyling (`apply(style:)`) rewrites the
-    /// storage's attributes, but undo operations keep the text they removed
-    /// with the attributes it had — undoing a deletion after a zoom would
-    /// bring back a run in the old font. Every character edit is therefore
-    /// stamped with the current base font and colour; attribute changes are
-    /// left alone (they are ours). Changing attributes, not characters, is
-    /// what `didProcessEditing` allows. Per keystroke this touches the typed
-    /// range. ADDED, not replaced: `setAttributes` would also strip what
-    /// NSTextView itself keeps on the range — the marked-text underline of an
-    /// input method or a dead key composing there.
+    private static let ltrParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.baseWritingDirection = .leftToRight
+        style.alignment = .left
+        return style.copy() as! NSParagraphStyle
+    }()
+
+    private static let rtlParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.baseWritingDirection = .rightToLeft
+        style.alignment = .right
+        return style.copy() as! NSParagraphStyle
+    }()
+
+    private static func isRTLSourceLine(_ line: String) -> Bool {
+        if line.hasPrefix("```") || line.hasPrefix("~~~") || line.hasPrefix("    ") || line.hasPrefix("\t") {
+            return false
+        }
+        var firstStrongIsRTL: Bool? = nil
+        var rtlCount = 0
+        var ltrCount = 0
+        for scalar in line.unicodeScalars {
+            let v = scalar.value
+            if (0x2500...0x257F).contains(v) {
+                return false
+            }
+            if (0x0590...0x05FF).contains(v) || (0xFB1D...0xFB4F).contains(v) ||
+               (0x0600...0x06FF).contains(v) || (0x0750...0x077F).contains(v) ||
+               (0x08A0...0x08FF).contains(v) || (0xFB50...0xFDFF).contains(v) ||
+               (0xFE70...0xFEFF).contains(v) {
+                if firstStrongIsRTL == nil { firstStrongIsRTL = true }
+                rtlCount += 1
+            } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) ||
+                      ((0x00C0...0x024F).contains(v) && v != 0x00D7 && v != 0x00F7) ||
+                      (0x0370...0x03FF).contains(v) || (0x0400...0x04FF).contains(v) {
+                if firstStrongIsRTL == nil { firstStrongIsRTL = false }
+                ltrCount += 1
+            }
+        }
+        guard rtlCount > 0 else { return false }
+        return (firstStrongIsRTL == true) || (rtlCount > ltrCount)
+    }
+
+    private var pendingDirectionRange: NSRange?
+    private var pendingDirectionWork: DispatchWorkItem?
+
+    private func cancelPendingDirectionUpdate() {
+        pendingDirectionWork?.cancel()
+        pendingDirectionWork = nil
+        pendingDirectionRange = nil
+    }
+
+    private func recordPendingDirectionRange(_ editedRange: NSRange, changeInLength delta: Int) {
+        if let existing = pendingDirectionRange {
+            var adjustedLoc = existing.location
+            var adjustedEnd = NSMaxRange(existing)
+            let editStart = editedRange.location
+            let oldEditLength = max(0, editedRange.length - delta)
+            let oldEditEnd = editStart + oldEditLength
+            if adjustedLoc >= oldEditEnd {
+                adjustedLoc += delta
+            } else if adjustedLoc > editStart {
+                adjustedLoc = editStart
+            }
+            if adjustedEnd >= oldEditEnd {
+                adjustedEnd += delta
+            } else if adjustedEnd > editStart {
+                adjustedEnd = editStart
+            }
+            let loc = min(adjustedLoc, editedRange.location)
+            let end = max(adjustedEnd, NSMaxRange(editedRange))
+            let clampedLoc = max(0, min(loc, textStorage.length))
+            let clampedEnd = max(clampedLoc, min(end, textStorage.length))
+            pendingDirectionRange = NSRange(location: clampedLoc, length: clampedEnd - clampedLoc)
+        } else {
+            pendingDirectionRange = editedRange
+        }
+    }
+
+    private func schedulePendingDirectionUpdate() {
+        guard pendingDirectionWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingDirectionWork = nil
+            self.flushPendingParagraphDirections()
+        }
+        pendingDirectionWork = work
+        DispatchQueue.main.async(execute: work)
+    }
+
+    private func flushPendingParagraphDirections() {
+        pendingDirectionWork?.cancel()
+        pendingDirectionWork = nil
+        guard !textView.hasMarkedText() else { return }
+        guard let range = pendingDirectionRange else { return }
+        pendingDirectionRange = nil
+        applyParagraphDirections(in: range)
+    }
+
+    private func syncTypingParagraphStyle() {
+        let target: NSParagraphStyle
+        let length = textStorage.length
+        if length == 0 {
+            target = Self.ltrParagraphStyle
+        } else {
+            let index = min(max(textView.selectedRange().location, 0), length - 1)
+            target = (textStorage.attribute(.paragraphStyle, at: index, effectiveRange: nil) as? NSParagraphStyle)
+                ?? Self.ltrParagraphStyle
+        }
+        if (textView.typingAttributes[.paragraphStyle] as? NSParagraphStyle) != target {
+            var attrs = textView.typingAttributes
+            attrs[.paragraphStyle] = target
+            textView.typingAttributes = attrs
+        }
+    }
+
+    private func applyParagraphDirections(in range: NSRange) {
+        let length = textStorage.length
+        guard length > 0 else {
+            syncTypingParagraphStyle()
+            return
+        }
+        let nsStr = textStorage.mutableString
+        let loc = min(max(0, range.location), length - 1)
+        let maxEnd = min(length, max(loc, min(length, NSMaxRange(range)) + 1))
+        let affected = nsStr.paragraphRange(for: NSRange(location: loc, length: max(0, maxEnd - loc)))
+        var updates: [(NSRange, NSParagraphStyle)] = []
+        var pos = affected.location
+        let end = NSMaxRange(affected)
+        while pos < end {
+            let paraRange = nsStr.paragraphRange(for: NSRange(location: pos, length: 0))
+            guard paraRange.length > 0 else { break }
+            let paraText = nsStr.substring(with: paraRange)
+            let style = Self.isRTLSourceLine(paraText) ? Self.rtlParagraphStyle : Self.ltrParagraphStyle
+            var eff = NSRange(location: 0, length: 0)
+            let current = textStorage.attribute(.paragraphStyle, at: paraRange.location,
+                                                longestEffectiveRange: &eff, in: paraRange) as? NSParagraphStyle
+            if current != style || !NSEqualRanges(eff, paraRange) {
+                if let last = updates.last, last.1 === style, NSMaxRange(last.0) == paraRange.location {
+                    updates[updates.count - 1].0.length += paraRange.length
+                } else {
+                    updates.append((paraRange, style))
+                }
+            }
+            pos = NSMaxRange(paraRange)
+        }
+        if !updates.isEmpty {
+            let savedRanges = textView.selectedRanges
+            isFixingAttributes = true
+            defer { isFixingAttributes = false }
+            textStorage.beginEditing()
+            for (runRange, style) in updates {
+                textStorage.addAttribute(.paragraphStyle, value: style, range: runRange)
+            }
+            textStorage.endEditing()
+            if textView.selectedRanges.map(\.rangeValue) != savedRanges.map(\.rangeValue) {
+                textView.selectedRanges = savedRanges
+            }
+        }
+        syncTypingParagraphStyle()
+    }
+
+    /// Plain text has ONE base font and colour. Restyling (`apply(style:)`)
+    /// rewrites the storage's attributes, but undo operations keep the text
+    /// they removed with the attributes it had — undoing a deletion after a
+    /// zoom would bring back a run in the old font. Every character edit is
+    /// therefore stamped with the current base font and colour in
+    /// `willProcessEditing` (strictly within `editedRange` so TextKit 1
+    /// Hebrew font fallback succeeds immediately without expanding `editedRange`
+    /// across line breaks); attribute-only changes are ignored via
+    /// `isFixingAttributes`. ADDED, not replaced: `setAttributes` would also
+    /// strip what NSTextView itself keeps on the range — the marked-text
+    /// underline of an input method or a dead key composing there. Paragraph
+    /// directions (`.paragraphStyle`) are applied separately after editing
+    /// finishes so `editedRange` never expands over trailing newlines.
     func textStorage(_ textStorage: NSTextStorage, willProcessEditing editedMask: NSTextStorageEditActions,
                      range editedRange: NSRange, changeInLength delta: Int) {
         guard editedMask.contains(.editedCharacters), !isFixingAttributes,
@@ -1150,6 +1326,8 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
         if editedMask.contains(.editedCharacters) {
             textGeneration &+= 1
             scheduleTint()
+            recordPendingDirectionRange(editedRange, changeInLength: delta)
+            schedulePendingDirectionUpdate()
         }
     }
 
@@ -1157,6 +1335,7 @@ final class SourceEditorController: NSObject, NSTextViewDelegate, NSTextStorageD
         cachedIndentUnit = nil
         // A kept top line is a character offset; an edit may have moved it.
         dropPendingAnchor()
+        flushPendingParagraphDirections()
         onChange?()
     }
 }

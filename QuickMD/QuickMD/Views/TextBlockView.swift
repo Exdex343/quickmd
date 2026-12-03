@@ -111,6 +111,7 @@ struct TextBlockView: View {
             onLink: onLink
         )
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.layoutDirection, BlockTextConverter.isRTLText(ns.string) ? .rightToLeft : .leftToRight)
         .task(id: cacheKey) {
             // Nothing to cache when the string was handed to us already built —
             // and skipping the @State write avoids a pointless re-render per cell.

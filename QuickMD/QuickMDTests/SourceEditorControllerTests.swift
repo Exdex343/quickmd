@@ -1426,6 +1426,151 @@ final class SourceEditorControllerTests: XCTestCase {
         waitUntil { controller.tintApplyCount == 4 }
         assertSameColor(tint(controller, at: 0).color, light.keywordColor, appearance: nil)
     }
+
+    // MARK: - RTL & Paragraph Directions
+
+    private func assertParagraphDirection(_ controller: SourceEditorController, at index: Int,
+                                          direction: NSWritingDirection, alignment: NSTextAlignment,
+                                          file: StaticString = #filePath, line: UInt = #line) {
+        let storage = controller.textView.textStorage!
+        let paraRange = storage.mutableString.paragraphRange(for: NSRange(location: index, length: 0))
+        var eff = NSRange()
+        let style = storage.attribute(.paragraphStyle, at: paraRange.location,
+                                      longestEffectiveRange: &eff, in: paraRange) as? NSParagraphStyle
+        XCTAssertNotNil(style, "missing paragraphStyle at \(index)", file: file, line: line)
+        XCTAssertEqual(eff, paraRange, "paragraphStyle must cover the whole paragraph at \(index)",
+                       file: file, line: line)
+        XCTAssertEqual(style?.baseWritingDirection, direction, file: file, line: line)
+        XCTAssertEqual(style?.alignment, alignment, file: file, line: line)
+    }
+
+    func testMidLineTypingAdvancesCaretByOneOnSameLineInEnglishAndHebrew() {
+        let (controller, _, _) = makeEditor("hello\nsecond line")
+        controller.textView.setSelectedRange(NSRange(location: 2, length: 0))
+        for (index, ch) in ["a", "b", "c"].enumerated() {
+            type(controller, ch)
+            XCTAssertEqual(controller.textView.selectedRange(), NSRange(location: 3 + index, length: 0),
+                           "English keystroke '\(ch)' must advance caret by +1")
+            XCTAssertEqual(controller.caretLine, 0, "English keystroke '\(ch)' must stay on line 0")
+        }
+        XCTAssertEqual(controller.text, "heabcllo\nsecond line")
+        assertParagraphDirection(controller, at: 0, direction: .leftToRight, alignment: .left)
+
+        controller.load("שלום\nשורה שנייה")
+        controller.textView.setSelectedRange(NSRange(location: 2, length: 0))
+        for (index, ch) in ["א", "ב", "ג"].enumerated() {
+            type(controller, ch)
+            XCTAssertEqual(controller.textView.selectedRange(), NSRange(location: 3 + index, length: 0),
+                           "Hebrew keystroke '\(ch)' must advance caret by +1")
+            XCTAssertEqual(controller.caretLine, 0, "Hebrew keystroke '\(ch)' must stay on line 0")
+        }
+        XCTAssertEqual(controller.text, "שלאבגום\nשורה שנייה")
+        let storage = controller.textView.textStorage!
+        assertParagraphDirection(controller, at: 0, direction: .rightToLeft, alignment: .right)
+        assertParagraphDirection(controller, at: SourceEditSupport.lineStart(1, in: storage.mutableString),
+                                 direction: .rightToLeft, alignment: .right)
+        for index in [2, 3, 4] {
+            let font = storage.attribute(.font, at: index, effectiveRange: nil) as? NSFont
+            XCTAssertEqual(font?.pointSize, BlockLayout.Code.codeFontSize)
+            assertSameColor(storage.attribute(.foregroundColor, at: index, effectiveRange: nil) as? NSColor,
+                            light.textColor, appearance: nil)
+        }
+    }
+
+    func testParagraphDirectionsFollowSourceLineHeuristics() {
+        let lines: [(text: String, direction: NSWritingDirection, alignment: NSTextAlignment)] = [
+            ("שלום עולם", .rightToLeft, .right),
+            ("`Legal Courses Studio` הוא פרויקט לימודי משפטי", .rightToLeft, .right),
+            ("שלום world", .rightToLeft, .right),
+            ("Hello world", .leftToRight, .left),
+            ("Hello world שלום", .leftToRight, .left),
+            ("```שלום", .leftToRight, .left),
+            ("~~~שלום", .leftToRight, .left),
+            ("    שלום", .leftToRight, .left),
+            ("\tשלום", .leftToRight, .left),
+            ("├── שלום", .leftToRight, .left),
+        ]
+        let (controller, _, _) = makeEditor(lines.map(\.text).joined(separator: "\n"))
+        let mutable = controller.textView.textStorage!.mutableString
+        for (lineIndex, spec) in lines.enumerated() {
+            let offset = SourceEditSupport.lineStart(lineIndex, in: mutable)
+            assertParagraphDirection(controller, at: offset, direction: spec.direction, alignment: spec.alignment)
+        }
+    }
+
+    func testParagraphDirectionsUpdateAcrossTypingSplitMergeUndoRedoLoadReloadReplaceAllAndStyle() {
+        let (controller, _, _) = makeEditor("")
+        type(controller, "שלום")
+        XCTAssertEqual(controller.textView.selectedRange(), NSRange(location: 4, length: 0))
+        assertParagraphDirection(controller, at: 0, direction: .rightToLeft, alignment: .right)
+        let typingRTL = controller.textView.typingAttributes[.paragraphStyle] as? NSParagraphStyle
+        XCTAssertEqual(typingRTL?.baseWritingDirection, .rightToLeft)
+        XCTAssertEqual(typingRTL?.alignment, .right)
+
+        type(controller, " hello")
+        XCTAssertEqual(controller.text, "שלום hello")
+        XCTAssertEqual(controller.textView.selectedRange(), NSRange(location: 10, length: 0))
+        assertParagraphDirection(controller, at: 0, direction: .rightToLeft, alignment: .right)
+
+        // Split "שלום |hello" across a newline: line 0 stays RTL, line 1 becomes LTR.
+        controller.textView.setSelectedRange(NSRange(location: 5, length: 0))
+        command(controller, #selector(NSResponder.insertNewline(_:)))
+        XCTAssertEqual(controller.text, "שלום \nhello")
+        XCTAssertEqual(controller.textView.selectedRange(), NSRange(location: 6, length: 0))
+        XCTAssertEqual(controller.caretLine, 1)
+        assertParagraphDirection(controller, at: 0, direction: .rightToLeft, alignment: .right)
+        assertParagraphDirection(controller, at: 6, direction: .leftToRight, alignment: .left)
+
+        // Undo restores the single RTL line; redo splits back to RTL + LTR.
+        controller.undoManager.undo()
+        XCTAssertEqual(controller.text, "שלום hello")
+        XCTAssertEqual(controller.caretLine, 0)
+        assertParagraphDirection(controller, at: 0, direction: .rightToLeft, alignment: .right)
+
+        controller.undoManager.redo()
+        XCTAssertEqual(controller.text, "שלום \nhello")
+        assertParagraphDirection(controller, at: 0, direction: .rightToLeft, alignment: .right)
+        assertParagraphDirection(controller, at: 6, direction: .leftToRight, alignment: .left)
+
+        // Merge back by deleting the newline.
+        controller.textView.setSelectedRange(NSRange(location: 6, length: 0))
+        command(controller, #selector(NSResponder.deleteBackward(_:)))
+        XCTAssertEqual(controller.text, "שלום hello")
+        assertParagraphDirection(controller, at: 0, direction: .rightToLeft, alignment: .right)
+
+        // Reload and apply(style:) preserve directions without adding undo steps.
+        controller.reload("English\nשלום")
+        XCTAssertFalse(controller.undoManager.canUndo)
+        assertParagraphDirection(controller, at: 0, direction: .leftToRight, alignment: .left)
+        assertParagraphDirection(controller, at: 8, direction: .rightToLeft, alignment: .right)
+
+        controller.textView.setSelectedRange(NSRange(location: 8, length: 0))
+        controller.apply(style: style(dark, scale: 1.5))
+        XCTAssertFalse(controller.undoManager.canUndo)
+        assertParagraphDirection(controller, at: 0, direction: .leftToRight, alignment: .left)
+        assertParagraphDirection(controller, at: 8, direction: .rightToLeft, alignment: .right)
+        let styledTyping = controller.textView.typingAttributes[.paragraphStyle] as? NSParagraphStyle
+        XCTAssertEqual(styledTyping?.baseWritingDirection, .rightToLeft)
+        XCTAssertEqual(styledTyping?.alignment, .right)
+
+        // replaceAll updates directions and restores them across undo/redo.
+        userAction(controller) { controller.replaceAll(with: "שורה עברית\nEnglish line") }
+        let mutable = controller.textView.textStorage!.mutableString
+        assertParagraphDirection(controller, at: 0, direction: .rightToLeft, alignment: .right)
+        assertParagraphDirection(controller, at: SourceEditSupport.lineStart(1, in: mutable),
+                                 direction: .leftToRight, alignment: .left)
+
+        controller.undoManager.undo()
+        XCTAssertEqual(controller.text, "English\nשלום")
+        assertParagraphDirection(controller, at: 0, direction: .leftToRight, alignment: .left)
+        assertParagraphDirection(controller, at: 8, direction: .rightToLeft, alignment: .right)
+
+        controller.undoManager.redo()
+        XCTAssertEqual(controller.text, "שורה עברית\nEnglish line")
+        assertParagraphDirection(controller, at: 0, direction: .rightToLeft, alignment: .right)
+        assertParagraphDirection(controller, at: SourceEditSupport.lineStart(1, in: mutable),
+                                 direction: .leftToRight, alignment: .left)
+    }
 }
 
 

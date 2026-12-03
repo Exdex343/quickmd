@@ -90,6 +90,7 @@ struct AlertBlockView: View {
                 .frame(width: Metrics.accentBarWidth)
         }
         .clipShape(RoundedRectangle(cornerRadius: Metrics.cornerRadius))
+        .environment(\.layoutDirection, BlockTextConverter.isRTLText(content) ? .rightToLeft : .leftToRight)
     }
 
     /// One attributed string for the whole alert body — see
